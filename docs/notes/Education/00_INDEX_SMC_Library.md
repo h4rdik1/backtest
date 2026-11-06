@@ -61,4 +61,18 @@ Welcome to your study library. All core concepts, playbooks, and diagnostic fixe
 
 ---
 
+### 06. [Full-Stack React & Python Engineering Mastery](file:///e:/backtest/notes/Education/06_Fullstack_React_and_Python_Engineering_Mastery.md)
+* **Filename:** `06_Fullstack_React_and_Python_Engineering_Mastery.md`
+* **Purpose:** Deep-dive study guide on every React 19, TypeScript, and Python architectural pattern used in this project.
+* **Key Topics:**
+  * React 19 Container / Orchestrator Pattern (`App.tsx`) and Decoupled State Routing.
+  * Server State & Polling with `@tanstack/react-query`.
+  * The Imperative-to-Declarative Canvas Bridge (TradingView Lightweight Charts v4 Split Hook Pattern).
+  * Schema Adapter Pattern for Heterogeneous APIs (`snake_case` vs. `PascalCase`).
+  * Accessible Modals, Focus Control & Financial Numeric Tokens (`tabular-nums`).
+  * Python Zero-Dependency `http.server` & In-Memory TTL Cache Engine.
+  * Multi-Process Supervisor (`subprocess` + Threads) & Atomic File Persistence (`os.replace`).
+
+---
+
 *Last Updated: November 06, 2026 — Centralized and numbered for instant navigation.*
