@@ -15,11 +15,12 @@ from core.config import (
     USE_PULLBACK_FILTER, USE_AUTO_BREAKEVEN, USE_LTF_OB_ENTRY,
     SKIP_COUNTER_TREND, SKIP_RANGING_REGIME,
     MIN_SL_PCT_BTC, MIN_SL_PCT_ALTS,
-    MAX_TRADE_DURATION,
+    MAX_TRADE_DURATION, MAX_DAILY_TRADES,
     TEST_START, DATA_DIR,
     TF_CONTEXT, TF_BIAS, TF_ENTRY, ACTIVE_CHAIN, chain_label,
     PROTECTED_SWING_LOOKBACK, PROTECTED_SWING_BUFFER,
-    MAX_STOP_DISTANCE, PREFER_HTF_STRUCTURAL_SL,
+    MAX_STOP_DISTANCE, PREFER_HTF_STRUCTURAL_SL, SL_MODE,
+    FEE_RATE, SLIPPAGE_RATE,
     # Task 1 — SFP constants
     MIN_SWEEP_BUFFER_PCT, MAX_SWEEP_WAIT_BARS, SFP_CLOSE_BUFFER_PCT,
 )
@@ -115,6 +116,16 @@ def get_liquidity_sweeps(df: pd.DataFrame, n: int = 5) -> pd.DataFrame:
     return detect_liquidity_sweeps(df.copy(), lookback=10)
 
 
+def candle_duration(df: pd.DataFrame) -> pd.Timedelta:
+    """
+    Length of one candle. Index timestamps are candle OPEN times, so a candle's
+    high/low/close are only known at index + candle_duration(df).
+    """
+    if len(df) < 2:
+        raise ValueError("Need at least 2 candles to infer the timeframe")
+    return df.index.to_series().diff().median()
+
+
 def find_order_blocks(df: pd.DataFrame) -> List[Dict]:
     """
     Order Block detection.
@@ -146,6 +157,8 @@ def find_order_blocks(df: pd.DataFrame) -> List[Dict]:
                         if df['low'].iloc[j] == lows_around.min():
                             obs.append({
                                 "time": df.index[j],
+                                # swing check reads up to bar j + OB_SWING_LOOKBACK
+                                "confirm_idx": j + OB_SWING_LOOKBACK,
                                 "high": ob_high, "low": ob_low,
                                 "median": (ob_open + ob_close) / 2,
                                 "active": True,
@@ -163,6 +176,8 @@ def find_order_blocks(df: pd.DataFrame) -> List[Dict]:
                         if df['high'].iloc[j] == highs_around.max():
                             obs.append({
                                 "time": df.index[j],
+                                # swing check reads up to bar j + OB_SWING_LOOKBACK
+                                "confirm_idx": j + OB_SWING_LOOKBACK,
                                 "high": ob_high, "low": ob_low,
                                 "median": (ob_open + ob_close) / 2,
                                 "active": True,
@@ -489,13 +504,15 @@ def find_latest_sfp(
         # Try to find a completed SFP with the sweep candle at bar i
         result = detect_sfp_pattern(df, i, is_long)
         if result is not None and result["confirmed"]:
-            # Apply buffer so SL sits just beyond the sweep wick
+            # Apply buffer so SL sits just beyond the sweep wick tip
             if is_long:
-                # SL goes just below the sweep candle's wick (C2 low with buffer)
-                wick_price = result["sfp_level"] * (1.0 - buffer)
+                # SL goes just below the sweep candle's actual lowest wick tip
+                sweep_extreme = df['low'].iloc[result["sweep_idx"]]
+                wick_price = min(sweep_extreme, result["sfp_level"]) * (1.0 - buffer)
             else:
-                # SL goes just above the sweep candle's wick (C2 high with buffer)
-                wick_price = result["sfp_level"] * (1.0 + buffer)
+                # SL goes just above the sweep candle's actual highest wick tip
+                sweep_extreme = df['high'].iloc[result["sweep_idx"]]
+                wick_price = max(sweep_extreme, result["sfp_level"]) * (1.0 + buffer)
 
             sfp_timestamp = df.index[result["sweep_idx"]]
             return (wick_price, sfp_timestamp)
@@ -640,6 +657,33 @@ def get_hourly_bias(df_bias: pd.DataFrame) -> pd.DataFrame:
 # TRADE SIMULATION
 # ══════════════════════════════════════════════════════════════
 
+def apply_costs(trade: Dict, account: float, exit_price: float, market_exit: bool) -> float:
+    """
+    Turn a closed trade's gross P&L into net P&L and return the adjusted account.
+
+    Size is the quantity that loses FIXED_SL_USDT at the initial stop. Every fill
+    pays FEE_RATE; market fills also pay SLIPPAGE_RATE. The entry is a market fill
+    (the simulator enters at the candle close). A partial exit is a limit fill.
+    """
+    entry = trade["Entry $"]
+    qty = FIXED_SL_USDT / trade["risk_price"]
+    remaining = 1.0
+    cost = qty * entry * (FEE_RATE + SLIPPAGE_RATE)
+    if trade.get("partial_exit_done", False):
+        cost += qty * PARTIAL_EXIT_PCT * trade["partial_trigger"] * FEE_RATE
+        remaining -= PARTIAL_EXIT_PCT
+    exit_rate = FEE_RATE + (SLIPPAGE_RATE if market_exit else 0.0)
+    cost += qty * remaining * exit_price * exit_rate
+
+    trade["gross_pnl"] = trade["pnl"]
+    trade["costs"] = cost
+    trade["pnl"] = trade["gross_pnl"] - cost
+    trade["r_multiple"] = trade["pnl"] / FIXED_SL_USDT
+    account -= cost
+    trade["account"] = account
+    return account
+
+
 def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
                     df_htf: pd.DataFrame = None,
                     symbol: str = None,
@@ -673,9 +717,28 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
     bias_series = bias_result['bias']
     bias_reasons = bias_result['bias_reason']
 
-    # Align bias to entry TF
-    bias_aligned = bias_series.reindex(df_ltf.index, method='ffill')
-    reason_aligned = bias_reasons.reindex(df_ltf.index, method='ffill').fillna("")
+    # Align bias to entry TF using CLOSED candles only. A decision is made when
+    # the entry candle closes, and may use a bias candle only if it closed by then.
+    ltf_dur = candle_duration(df_ltf)
+    bias_dur = candle_duration(df_bias)
+    decision_times = df_ltf.index + ltf_dur
+    bias_known_at = df_bias.index + bias_dur
+
+    def align_closed(series, fill):
+        out = pd.Series(series.values, index=bias_known_at).reindex(decision_times, method='ffill')
+        out.index = df_ltf.index
+        return out.fillna(fill)
+
+    bias_aligned = align_closed(bias_series, 0)
+    reason_aligned = align_closed(bias_reasons, "")
+    daily_dur = candle_duration(df_daily) if df_daily is not None else None
+
+    # 4H candles for the stop, built from the entry candles (indexed by OPEN time)
+    h4_dur = pd.Timedelta(hours=4)
+    df_4h = df_ltf.resample("4h").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last"}).dropna()
+    h4_known_at = df_4h.index + h4_dur
+    h4_cache = {}   # (closed 4H candles, direction) -> SFP; it only changes when a 4H candle closes
 
     fvgs_ltf = calc_fvgs(df_ltf)
 
@@ -697,11 +760,18 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
     visited_fvgs = set()
     active_bull_fvgs = []
     active_bear_fvgs = []
+    current_day = None
+    trades_today = 0
 
     for i in range(25, len(df_ltf)):
         funnel["Total Bars Scanned"] += 1
         row = df_ltf.iloc[i]
         timestamp = df_ltf.index[i]
+
+        bar_date = timestamp.date()
+        if bar_date != current_day:
+            current_day = bar_date
+            trades_today = 0
 
         # -- Register new FVGs --
         if fvgs_ltf['fvg_bull'].iloc[i]:
@@ -736,14 +806,20 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
                     best = price_slice["low"].min()
                     one_r_hit = (entry_px - best) >= risk_px
                 if not one_r_hit:
-                    pnl = -FIXED_SL_USDT
+                    # Real result at this close; a stop hit on this candle caps it at -1R
+                    move_r = (row['close'] - entry_px) * direction / risk_px
+                    stopped = (row['low'] <= current_trade["Stop $"] if direction == 1
+                               else row['high'] >= current_trade["Stop $"])
+                    r_gross = -1.0 if stopped else max(move_r, -1.0)
+                    pnl = FIXED_SL_USDT * r_gross
                     account += pnl
                     current_trade.update({
                         "exit_time": timestamp.strftime("%Y-%m-%d %H:%M"),
                         "result": "TIME_INVALID", "pnl": pnl, "account": account,
                         "duration_bars": bars_open,
-                        "r_multiple": -1.0
+                        "r_multiple": r_gross
                     })
+                    account = apply_costs(current_trade, account, row['close'], market_exit=True)
                     trades.append(current_trade)
                     in_trade = False
                     current_trade = None
@@ -759,37 +835,52 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
                 if not current_trade.get("partial_exit_done", False):
                     if row['high'] >= current_trade["partial_trigger"]:
                         current_trade["partial_exit_done"] = True
-                        partial_pnl = (FIXED_SL_USDT * RISK_REWARD) * PARTIAL_EXIT_PCT
+                        partial_pnl = (FIXED_SL_USDT * PARTIAL_EXIT_R) * PARTIAL_EXIT_PCT
+                        current_trade["partial_pnl"] = partial_pnl
                         account += partial_pnl
 
-                if row['low'] <= current_trade["Stop $"]:
+                sl_hit = row['low'] <= current_trade["Stop $"]
+                tp_hit = row['high'] >= current_trade["Target $"]
+
+                # Intra-bar conflict resolution
+                if sl_hit and tp_hit:
+                    if row['open'] >= current_trade["Target $"]:
+                        sl_hit = False
+                    else:
+                        tp_hit = False
+
+                if sl_hit:
                     result = "BE" if current_trade.get("be_triggered", False) else "LOSS"
                     if current_trade.get("partial_exit_done", False):
-                        pnl = 0.0
+                        remaining_pnl = 0.0 if result == "BE" else (-FIXED_SL_USDT * (1.0 - PARTIAL_EXIT_PCT))
                     else:
-                        pnl = 0.0 if result == "BE" else -FIXED_SL_USDT
-                    account += pnl
+                        remaining_pnl = 0.0 if result == "BE" else -FIXED_SL_USDT
+                    account += remaining_pnl
+                    total_pnl = current_trade.get("partial_pnl", 0.0) + remaining_pnl
                     current_trade.update({
                         "exit_time": timestamp.strftime("%Y-%m-%d %H:%M"),
-                        "result": result, "pnl": pnl, "account": account,
+                        "result": result, "pnl": total_pnl, "account": account,
                         "duration_bars": i - current_trade["_entry_idx"],
-                        "r_multiple": pnl / abs(FIXED_SL_USDT) if pnl != 0 else 0
+                        "r_multiple": total_pnl / abs(FIXED_SL_USDT) if total_pnl != 0 else 0
                     })
+                    account = apply_costs(current_trade, account, current_trade["Stop $"], market_exit=True)
                     trades.append(current_trade)
                     in_trade = False
                     current_trade = None
-                elif row['high'] >= current_trade["Target $"]:
+                elif tp_hit:
                     if current_trade.get("partial_exit_done", False):
-                        pnl = (FIXED_SL_USDT * RISK_REWARD) * PARTIAL_EXIT_PCT
+                        remaining_pnl = (FIXED_SL_USDT * RISK_REWARD) * (1.0 - PARTIAL_EXIT_PCT)
                     else:
-                        pnl = FIXED_SL_USDT * RISK_REWARD
-                    account += pnl
+                        remaining_pnl = FIXED_SL_USDT * RISK_REWARD
+                    account += remaining_pnl
+                    total_pnl = current_trade.get("partial_pnl", 0.0) + remaining_pnl
                     current_trade.update({
                         "exit_time": timestamp.strftime("%Y-%m-%d %H:%M"),
-                        "result": "WIN", "pnl": pnl, "account": account,
+                        "result": "WIN", "pnl": total_pnl, "account": account,
                         "duration_bars": i - current_trade["_entry_idx"],
-                        "r_multiple": RISK_REWARD
+                        "r_multiple": total_pnl / abs(FIXED_SL_USDT) if total_pnl != 0 else 0
                     })
+                    account = apply_costs(current_trade, account, current_trade["Target $"], market_exit=False)
                     trades.append(current_trade)
                     in_trade = False
                     current_trade = None
@@ -803,37 +894,52 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
                 if not current_trade.get("partial_exit_done", False):
                     if row['low'] <= current_trade["partial_trigger"]:
                         current_trade["partial_exit_done"] = True
-                        partial_pnl = (FIXED_SL_USDT * RISK_REWARD) * PARTIAL_EXIT_PCT
+                        partial_pnl = (FIXED_SL_USDT * PARTIAL_EXIT_R) * PARTIAL_EXIT_PCT
+                        current_trade["partial_pnl"] = partial_pnl
                         account += partial_pnl
 
-                if row['high'] >= current_trade["Stop $"]:
+                sl_hit = row['high'] >= current_trade["Stop $"]
+                tp_hit = row['low'] <= current_trade["Target $"]
+
+                # Intra-bar conflict resolution
+                if sl_hit and tp_hit:
+                    if row['open'] <= current_trade["Target $"]:
+                        sl_hit = False
+                    else:
+                        tp_hit = False
+
+                if sl_hit:
                     result = "BE" if current_trade.get("be_triggered", False) else "LOSS"
                     if current_trade.get("partial_exit_done", False):
-                        pnl = 0.0
+                        remaining_pnl = 0.0 if result == "BE" else (-FIXED_SL_USDT * (1.0 - PARTIAL_EXIT_PCT))
                     else:
-                        pnl = 0.0 if result == "BE" else -FIXED_SL_USDT
-                    account += pnl
+                        remaining_pnl = 0.0 if result == "BE" else -FIXED_SL_USDT
+                    account += remaining_pnl
+                    total_pnl = current_trade.get("partial_pnl", 0.0) + remaining_pnl
                     current_trade.update({
                         "exit_time": timestamp.strftime("%Y-%m-%d %H:%M"),
-                        "result": result, "pnl": pnl, "account": account,
+                        "result": result, "pnl": total_pnl, "account": account,
                         "duration_bars": i - current_trade["_entry_idx"],
-                        "r_multiple": pnl / abs(FIXED_SL_USDT) if pnl != 0 else 0
+                        "r_multiple": total_pnl / abs(FIXED_SL_USDT) if total_pnl != 0 else 0
                     })
+                    account = apply_costs(current_trade, account, current_trade["Stop $"], market_exit=True)
                     trades.append(current_trade)
                     in_trade = False
                     current_trade = None
-                elif row['low'] <= current_trade["Target $"]:
+                elif tp_hit:
                     if current_trade.get("partial_exit_done", False):
-                        pnl = (FIXED_SL_USDT * RISK_REWARD) * PARTIAL_EXIT_PCT
+                        remaining_pnl = (FIXED_SL_USDT * RISK_REWARD) * (1.0 - PARTIAL_EXIT_PCT)
                     else:
-                        pnl = FIXED_SL_USDT * RISK_REWARD
-                    account += pnl
+                        remaining_pnl = FIXED_SL_USDT * RISK_REWARD
+                    account += remaining_pnl
+                    total_pnl = current_trade.get("partial_pnl", 0.0) + remaining_pnl
                     current_trade.update({
                         "exit_time": timestamp.strftime("%Y-%m-%d %H:%M"),
-                        "result": "WIN", "pnl": pnl, "account": account,
+                        "result": "WIN", "pnl": total_pnl, "account": account,
                         "duration_bars": i - current_trade["_entry_idx"],
-                        "r_multiple": RISK_REWARD
+                        "r_multiple": total_pnl / abs(FIXED_SL_USDT) if total_pnl != 0 else 0
                     })
+                    account = apply_costs(current_trade, account, current_trade["Target $"], market_exit=False)
                     trades.append(current_trade)
                     in_trade = False
                     current_trade = None
@@ -842,6 +948,10 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
         # ================================================================
         # ENTRY LOGIC — FVG Reaction
         # ================================================================
+
+        # Enforce daily trade cap
+        if trades_today >= MAX_DAILY_TRADES:
+            continue
 
         b = bias_aligned.iloc[i]
         if b == 0:
@@ -881,18 +991,30 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
         fvg_bull = fvgs_ltf['fvg_bull'].iloc[i]
         fvg_bear = fvgs_ltf['fvg_bear'].iloc[i]
         has_ob = False
+        matched_ob = None
 
         if USE_LTF_OB_ENTRY:
-            ob_bull = any(o['time'] == timestamp and o['type'] == 'bull' for o in ltf_obs_list)
-            ob_bear = any(o['time'] == timestamp and o['type'] == 'bear' for o in ltf_obs_list)
-            if b == 1 and ob_bull:
-                has_ob = True
-                if not ltf_reason_detail:
-                    ltf_reason_detail = f"OB Entry (formed @ {timestamp.strftime('%m-%d %H:%M')})"
-            if b == -1 and ob_bear:
-                has_ob = True
-                if not ltf_reason_detail:
-                    ltf_reason_detail = f"OB Entry (formed @ {timestamp.strftime('%m-%d %H:%M')})"
+            for o in reversed(ltf_obs_list):
+                if o['time'] < timestamp:
+                    if o['confirm_idx'] > i:      # not confirmed yet
+                        continue
+                    ob_idx = df_ltf.index.get_loc(o['time'])
+                    if i - ob_idx > 48:
+                        continue
+                    if b == 1 and o['type'] == 'bull':
+                        if row['low'] <= o['high'] and row['close'] >= o['low']:
+                            matched_ob = o
+                            has_ob = True
+                            if not ltf_reason_detail:
+                                ltf_reason_detail = f"OB Entry (zone {o['low']:.2f}-{o['high']:.2f}, formed @ {o['time'].strftime('%m-%d %H:%M')})"
+                            break
+                    elif b == -1 and o['type'] == 'bear':
+                        if row['high'] >= o['low'] and row['close'] <= o['high']:
+                            matched_ob = o
+                            has_ob = True
+                            if not ltf_reason_detail:
+                                ltf_reason_detail = f"OB Entry (zone {o['low']:.2f}-{o['high']:.2f}, formed @ {o['time'].strftime('%m-%d %H:%M')})"
+                            break
 
         if best_fvg is None and not (b == 1 and fvg_bull) and not (b == -1 and fvg_bear) and not has_ob:
             continue
@@ -917,16 +1039,10 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
             entry_key = f"{timestamp}_fvg"
             if not ltf_reason_detail:
                 ltf_reason_detail = f"FVG Formation (zone {fvg_btm:.2f}-{fvg_top:.2f} @ {timestamp.strftime('%m-%d %H:%M')})"
-        elif has_ob:
-            if is_bull:
-                match = [o for o in ltf_obs_list if o['time'] == timestamp and o['type'] == 'bull']
-            else:
-                match = [o for o in ltf_obs_list if o['time'] == timestamp and o['type'] == 'bear']
-            if not match:
-                continue
-            fvg_btm = match[0]['low']
-            fvg_top = match[0]['high']
-            entry_key = f"{timestamp}_ob"
+        elif has_ob and matched_ob is not None:
+            fvg_btm = matched_ob['low']
+            fvg_top = matched_ob['high']
+            entry_key = f"{matched_ob['time']}_ob"
         else:
             continue
 
@@ -946,6 +1062,8 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
                 continue
         funnel["Pullback Filter"] += 1
 
+        decision_time = timestamp + ltf_dur
+
         # ── HTF OB Confluence ──
         setup_tier = "B"
         htf_ob_reason = ""
@@ -953,6 +1071,8 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
             confluence = False
             for ob in htf_obs:
                 if not ob['active']:
+                    continue
+                if ob['confirm_idx'] >= len(df_bias) or bias_known_at[ob['confirm_idx']] > decision_time:
                     continue
                 dist_pct = min(abs(row['close'] - ob['high']), abs(row['close'] - ob['low'])) / row['close']
                 if dist_pct < 0.01:
@@ -966,7 +1086,7 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
 
         # ── Clamp bias to current bar (used by P/D filter AND SFP SL) ──
         # Computed once here to avoid duplicate slicing below.
-        bias_slice = df_bias[df_bias.index <= timestamp]
+        bias_slice = df_bias[bias_known_at <= decision_time]
 
         # ── Premium/Discount filter (1H / 4H Bias Range Focus) ──
         # Relaxed Daily HTF P/D restriction so trend continuation setups aren't blocked on Alts.
@@ -1030,11 +1150,23 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
         # bias_slice already computed above; clamp LTF too
         ltf_slice  = df_ltf.iloc[:i + 1]
 
-        htf_sfp = find_latest_sfp(bias_slice, is_long=is_bull, lookback=96)
-        ltf_sfp = find_latest_sfp(ltf_slice,  is_long=is_bull, lookback=100)
-
+        htf_sfp = ltf_sfp = None
         stop    = None
         sl_type = "fvg_boundary"
+
+        if SL_MODE == "4h_sfp":
+            # Stop beyond the wick of the latest CLOSED 4H SFP. No SFP, no trade.
+            key = (h4_known_at.searchsorted(decision_time, side="right"), is_bull)
+            if key not in h4_cache:
+                h4_cache[key] = find_latest_sfp(df_4h.iloc[:key[0]], is_long=is_bull, lookback=96)
+            h4_sfp = h4_cache[key]
+            if h4_sfp is None:
+                continue
+            stop    = h4_sfp[0]
+            sl_type = "4h_sfp"
+        else:
+            htf_sfp = find_latest_sfp(bias_slice, is_long=is_bull, lookback=96)
+            ltf_sfp = find_latest_sfp(ltf_slice,  is_long=is_bull, lookback=100)
 
         if htf_sfp:
             htf_sl_price, htf_sl_time = htf_sfp
@@ -1105,7 +1237,9 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
         funnel["Valid SL"] += 1
 
         # ── Build the full reason string ──
-        regime = classify_regime(df_daily, timestamp) if df_daily is not None else "ranging"
+        # classify_regime slices by open time, so step back one daily candle
+        regime = (classify_regime(df_daily, decision_time - daily_dur)
+                  if df_daily is not None else "ranging")
         train_test = "TEST" if timestamp.strftime("%Y-%m-%d") >= TEST_START else "TRAIN"
 
         # ── Trend-Following Filter (Counter-Trend Block) ──
@@ -1151,6 +1285,7 @@ def simulate_trades(df_ltf: pd.DataFrame, df_bias: pd.DataFrame,
         }
         funnel["Final Trades"] += 1
         in_trade = True
+        trades_today += 1
 
     # Cleanup old FVGs
     active_bull_fvgs = [f for f in active_bull_fvgs if len(df_ltf) - f[2] <= 48]

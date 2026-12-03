@@ -68,7 +68,7 @@ except (ImportError, ValueError):
 # CONFIGURATION, LOGGING & CONSTANTS
 # ==============================================================================
 
-DEFAULT_SYMBOLS: List[str] = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "HYPE/USDT"]
+DEFAULT_SYMBOLS: List[str] = ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "HYPE/USDT"]
 DEFAULT_EXCHANGE: str = "binance"
 DEFAULT_RISK_USD: float = 20.00
 DEFAULT_MIN_RR: float = 1.50

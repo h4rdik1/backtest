@@ -20,6 +20,9 @@ from .live_scanner_liquidity_transfer import (
     LiveScannerOrchestrator,
 )
 
+# Friendly alias for backwards compatibility
+LiquidityTransferEngine = LiquidityTransferLiveEngine
+
 __all__ = [
     "STARTING_ACCOUNT",
     "ACCOUNT_FLOOR",
@@ -30,6 +33,7 @@ __all__ = [
     "SetupState",
     "LiveScanResult",
     "LiquidityTransferLiveEngine",
+    "LiquidityTransferEngine",
     "CCXTDataFeed",
     "SignalPublisher",
     "LiveScannerOrchestrator",

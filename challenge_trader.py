@@ -22,7 +22,7 @@ import time
 import argparse
 import csv
 from datetime import datetime, timedelta, timezone
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple, Any
 import pandas as pd
 
 import models.backtest_cisd as cisd
@@ -68,6 +68,8 @@ from core.config import (
     # Task 10 — Live vs backtest
     LIVE_BACKTEST_CHECK_N,
     ENABLE_LIVE_BACKTEST_CHECK,
+    # Risk Parameters
+    MAX_OPEN_TRADES,
     # Health check
     run_system_health_check,
     ACCOUNT_SIZE,
@@ -84,8 +86,7 @@ CHALLENGE_START  = 5000.00
 CHALLENGE_FLOOR  = 4700.00  # hard floor — kept for backwards compat
 CHALLENGE_TARGET = 5500.00  # challenge passed
 RISK_PER_TRADE   = BASE_RISK_USDT  # base dollar risk per trade (score-adjusted dynamically)
-REWARD_PER_TRADE = 100.00   # 2R = $100 win (at full size)
-MAX_OPEN_TRADES  = 4        # max concurrent positions
+REWARD_PER_TRADE = round(BASE_RISK_USDT * RISK_REWARD, 2)   # dynamic R:R target reward
 DEFAULT_INTERVAL = 600      # 10 minutes
 
 # -----------------------------------------------------------
@@ -157,6 +158,7 @@ def load_state():
                 "status": "ACTIVE",
                 "closed_trades": [],
                 "open_trades": [],
+                "pending_trades": [],
                 "visited_signals": [],
                 "started_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 "next_trade_id": 1,
@@ -201,6 +203,11 @@ def save_state(state: Dict):
     tmp_file = STATE_FILE + ".tmp"
     with open(tmp_file, "w") as f:
         json.dump(state, f, indent=2, cls=StateEncoder)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
     os.replace(tmp_file, STATE_FILE)
 
 
@@ -255,6 +262,7 @@ def reset_state():
         "next_trade_id": 1,
         "closed_trades": [],       # History of closed trades
         "open_trades": [],         # Active positions
+        "pending_trades": [],      # Limit orders pending fill
         "visited_signals": [],     # Deduplication memory
         "halt_reason": None,       # Task 8 — why trading was halted
     }
@@ -303,7 +311,7 @@ def print_dashboard(state: Dict):
     pnl_sign = "+" if pnl >= 0 else ""
 
     print("\n" + "=" * 62)
-    print(f"  TTrades Challenge Trader  --  Scan #{state['scan_count']}")
+    print(f"  TTrades Challenge Trader [{CURRENT_MODEL.upper()}]  --  Scan #{state['scan_count']}")
     print(f"  {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     
     open_count = len(state.get("open_trades", []))
@@ -659,6 +667,100 @@ def check_time_invalidation(
 
 
 # -----------------------------------------------------------
+# LIQUIDITY TRANSFER SIGNAL SCANNER (4H Context -> 15M Execution)
+# -----------------------------------------------------------
+
+_LT_FEED = None
+
+def get_lt_feed(exchange_id: str = "binance"):
+    global _LT_FEED
+    if _LT_FEED is None or getattr(_LT_FEED, "exchange_id", None) != exchange_id:
+        try:
+            from models.liquidity_transfer.live_scanner_liquidity_transfer import CCXTDataFeed
+        except ImportError:
+            from models.live_scanner_liquidity_transfer import CCXTDataFeed
+        _LT_FEED = CCXTDataFeed(exchange_id=exchange_id)
+    return _LT_FEED
+
+
+def scan_for_liquidity_transfer_signal(
+    symbol: str, exchange_id: str = "binance"
+) -> Tuple[Optional[Dict], Optional[Dict], str]:
+    """
+    Scan a symbol using the validated Liquidity Transfer Model (4H Context -> 15M Execution).
+    Returns (active_signal, pending_signal, status_message):
+      - active_signal: if RETEST_ACTIVE (price reached 50% FVG retest zone)
+      - pending_signal: if MSS_CONFIRMED_PENDING_RETEST (awaiting pullback to limit entry)
+      - status_message: diagnostic string of the setup state
+    """
+    try:
+        from models.liquidity_transfer.live_scanner_liquidity_transfer import (
+            LiquidityTransferLiveEngine,
+            SetupState,
+        )
+    except ImportError:
+        from models.live_scanner_liquidity_transfer import (
+            LiquidityTransferLiveEngine,
+            SetupState,
+        )
+
+    feed = get_lt_feed(exchange_id)
+    try:
+        df_4h_closed, _, _ = feed.get_closed_and_live_candles(symbol, "4h", limit=50)
+        df_15m_closed, live_px, now_utc = feed.get_closed_and_live_candles(symbol, "15m", limit=100)
+    except Exception as e:
+        return None, None, f"FETCH_ERR: {e}"
+
+    engine = LiquidityTransferLiveEngine(risk_usd=20.00, entry_mode="midpoint")
+    res = engine.evaluate(symbol, df_4h_closed, df_15m_closed, live_px, now_utc)
+
+    if res.state not in (SetupState.RETEST_ACTIVE, SetupState.MSS_CONFIRMED_PENDING_RETEST):
+        return None, None, f"({res.state.value})"
+
+    sig = {
+        "symbol": symbol,
+        "chain": "liquidity_transfer",
+        "direction": res.direction,
+        "entry_price": round(res.entry_price, 8),
+        "sl_price": round(res.stop_loss, 8),
+        "tp_price": round(res.take_profit, 8),
+        "sl_type": "liquidity_buffered",
+        "current_price": round(live_px, 8),
+        "fvg_zone_low": round(res.fvg_btm, 8) if res.fvg_btm is not None else round(res.entry_price, 8),
+        "fvg_zone_high": round(res.fvg_top, 8) if res.fvg_top is not None else round(res.entry_price, 8),
+        "anchor_type": res.htf_bias_source or "4H_SFP",
+        "anchor_time": res.timestamp,
+        "setup_tier": "S" if res.state == SetupState.RETEST_ACTIVE else "A++",
+        "regime": "htf_aligned",
+        "bias_reason": f"4H {res.direction} Bias ({res.htf_bias_source} @ {res.htf_anchor_level:.2f}) -> 15M Body-Close MSS",
+        "exchange_id": exchange_id,
+        "signal_key": f"LT|{symbol}|{res.direction}|{round(res.entry_price, 2)}",
+        "is_counter_trend": False,
+        "metadata": {
+            "displacement_strength": 2.5,
+            "planned_rr": res.planned_rr,
+            "contracts": res.contracts,
+            "risk_usd": res.risk_usd,
+            "invalidation_level": res.invalidation_level,
+        },
+        "tf_htf": "4h",
+        "tf_mtf": "4h",
+        "tf_ltf": "15m",
+        "df_htf": df_4h_closed.tail(CHART_LOOKBACK_BARS).copy(),
+        "df_mtf": df_4h_closed.tail(CHART_LOOKBACK_BARS).copy(),
+        "df_ltf": df_15m_closed.tail(CHART_LOOKBACK_BARS).copy(),
+        "notes": f"LT Model: {res.message}",
+        "expires_at": (datetime.now() + timedelta(hours=24)).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+    if res.state == SetupState.RETEST_ACTIVE:
+        sig["entry_price"] = round(live_px, 8)
+        return sig, None, f"RETEST_ACTIVE ({res.message})"
+    else:
+        return None, sig, f"MSS_CONFIRMED_PENDING_RETEST ({res.message})"
+
+
+# -----------------------------------------------------------
 # SIGNAL SCANNER (adapted from live_scanner.scan_symbol)
 # -----------------------------------------------------------
 
@@ -735,6 +837,7 @@ def scan_for_signal(
         avg_body_lookback=FVG_AVG_BODY_LOOKBACK,
         min_size_mult=FVG_MIN_SIZE_MULT,
         min_volume_mult=FVG_MIN_VOLUME_MULT,
+        timeframe=tf_ltf,
     )
     ltf_obs = cisd.find_order_blocks(df_ltf_df) if USE_LTF_OB_ENTRY else []
     htf_obs = cisd.find_order_blocks(df_bias_df)
@@ -750,6 +853,9 @@ def scan_for_signal(
             bias_dir == -1 and fvgs["fvg_bear"].iloc[j]
         )
         if has_fvg and latest_fvg_idx == -1:
+            # Check expiry (Task 7)
+            if lux.is_fvg_expired(j, last_idx, tf_ltf):
+                continue
             latest_fvg_idx = j
             if bias_dir == 1:
                 fvg_range = (fvgs["fvg_bull_btm"].iloc[j], fvgs["fvg_bull_top"].iloc[j])
@@ -992,14 +1098,20 @@ def open_trade(state: Dict, signal: Dict) -> Dict:
     tid = f"T{state['next_trade_id']:04d}"
 
     # ── TASK 6: Score the setup and compute risk-adjusted size ──
-    setup_score = score_setup(signal)
-    trade_risk  = get_risk_for_score(setup_score)
-    if trade_risk <= 0:
-        event(state, "SKIP", f"Score {setup_score}/13 below minimum — setup skipped.")
-        return None  # Score too low — don't take this trade
+    if CURRENT_MODEL == "liquidity_transfer" or signal.get("chain") == "liquidity_transfer":
+        setup_score = 10
+        trade_risk = float(signal.get("metadata", {}).get("risk_usd", 20.00))
+        planned_rr = float(signal.get("metadata", {}).get("planned_rr", 2.0))
+        trade_reward = round(trade_risk * planned_rr, 2)
+    else:
+        setup_score = score_setup(signal)
+        trade_risk  = get_risk_for_score(setup_score)
+        if trade_risk <= 0:
+            event(state, "SKIP", f"Score {setup_score}/13 below minimum — setup skipped.")
+            return None  # Score too low — don't take this trade
 
-    # Scale the reward proportionally (same RR ratio, smaller size)
-    trade_reward = round(trade_risk * RISK_REWARD, 2)
+        # Scale the reward proportionally (same RR ratio, smaller size)
+        trade_reward = round(trade_risk * RISK_REWARD, 2)
 
     # ── TASK 3: Record which session we entered in ──
     session = get_current_session()
@@ -1148,6 +1260,10 @@ def check_and_close_trades(state: Dict):
         entry     = trade["entry_price"]
         risk      = abs(entry - sl)
 
+        # ── Pre-initialize risk and reward amounts for time invalidation and exit checks ──
+        trade_risk_amt   = trade.get("trade_risk",   RISK_PER_TRADE)
+        trade_reward_amt = trade.get("trade_reward", REWARD_PER_TRADE)
+
         # ── TASK 4: Calculate current R multiple ──
         if direction == "LONG":
             current_r = (close_now - entry) / risk if risk > 0 else 0
@@ -1253,8 +1369,12 @@ def check_and_close_trades(state: Dict):
                     if lo_val < lo_l:  # potential swing low
                         new_trail_sl = lo_val
                         current_trail = trade.get("trailing_sl") if trade.get("trailing_sl") is not None else sl
+                        if trade.get("be_triggered", False):
+                            current_trail = max(current_trail, entry)
                         # NEVER move the trailing stop backwards (only tighten)
                         if new_trail_sl > current_trail:
+                            if trade.get("be_triggered", False) and new_trail_sl < entry:
+                                break
                             trade["trailing_sl"] = new_trail_sl
                             trade["sl_price"]    = new_trail_sl
                             sl = new_trail_sl
@@ -1269,8 +1389,12 @@ def check_and_close_trades(state: Dict):
                     if hi_val > hi_l:  # potential swing high
                         new_trail_sl = hi_val
                         current_trail = trade.get("trailing_sl") if trade.get("trailing_sl") is not None else sl
+                        if trade.get("be_triggered", False):
+                            current_trail = min(current_trail, entry)
                         # NEVER move trailing stop backwards
                         if new_trail_sl < current_trail:
+                            if trade.get("be_triggered", False) and new_trail_sl > entry:
+                                break
                             trade["trailing_sl"] = new_trail_sl
                             trade["sl_price"]    = new_trail_sl
                             sl = new_trail_sl
@@ -1461,7 +1585,9 @@ def check_pending_trades(state: Dict):
                 continue
                 
             ex_id = pt.get("exchange_id", "binance")
-            df = cisd.fetch_live_ohlcv(pt["symbol"], "5m", 5, ex_id)
+            is_lt = pt.get("chain") == "liquidity_transfer"
+            tf = "15m" if is_lt else "5m"
+            df = cisd.fetch_live_ohlcv(pt["symbol"], tf, 5, ex_id)
             if df.empty:
                 still_pending.append(pt)
                 continue
@@ -1498,6 +1624,16 @@ def check_pending_trades(state: Dict):
                 triggered = True
                 
             if triggered:
+                # Check daily trade cap before filling pending orders
+                today_str = datetime.now().strftime("%Y-%m-%d")
+                trades_today = sum(
+                    1 for t in state.get("closed_trades", []) + state.get("open_trades", [])
+                    if t.get("opened_at", "").startswith(today_str)
+                )
+                if trades_today >= MAX_TRADES_PER_DAY:
+                    event(state, "CANCELLED", f"Pending {pt['symbol']} not filled — daily cap ({trades_today}/{MAX_TRADES_PER_DAY}) reached.")
+                    continue
+
                 if len(state["open_trades"]) < MAX_OPEN_TRADES:
                     # FILL LOGIC: We assume fill at the intended LIMIT price 'ent'
                     # unless the candle closed even BETTER (cur_price), in which
@@ -1510,36 +1646,41 @@ def check_pending_trades(state: Dict):
                     elif dire == "SHORT" and cur_price > ent:
                         fill_price = cur_price
                     
-                    # ── MINIMUM STOP DISTANCE ENFORCEMENT ──
-                    is_btc = "BTC" in pt["symbol"]
-                    min_sl_dist = MIN_SL_PCT_BTC if is_btc else MIN_SL_PCT_ALTS
-                    min_dist_price = fill_price * min_sl_dist
-                    
-                    actual_dist = abs(fill_price - sl)
-                    
-                    # If SL is too tight (< 0.3%/0.5%), we shift it slightly to survive noise
-                    # OR we can discard the trade if preferred. Here we shift it.
-                    if actual_dist < min_dist_price:
-                        if dire == "LONG":
-                            sl = fill_price - min_dist_price
-                        else:
-                            sl = fill_price + min_dist_price
-                        actual_dist = min_dist_price
-                    
-                    pt["entry_price"] = round(fill_price, 8)
-                    pt["sl_price"] = round(sl, 8)
-                    
-                    # Recalculate TP based on the NEW entry and 2R risk
-                    if dire == "LONG":
-                        pt["tp_price"] = round(fill_price + (actual_dist * RISK_REWARD), 8)
+                    if is_lt:
+                        # Liquidity Transfer already strictly calculated ATR-buffered SL and roadblock TP
+                        pt["entry_price"] = round(fill_price, 8)
                     else:
-                        pt["tp_price"] = round(fill_price - (actual_dist * RISK_REWARD), 8)
+                        # ── MINIMUM STOP DISTANCE ENFORCEMENT ──
+                        is_btc = "BTC" in pt["symbol"]
+                        min_sl_dist = MIN_SL_PCT_BTC if is_btc else MIN_SL_PCT_ALTS
+                        min_dist_price = fill_price * min_sl_dist
                         
-                    open_trade(state, pt)
-                    key = pt.get("signal_key")
-                    if key and key not in state.get("visited_signals", []):
-                        state.setdefault("visited_signals", []).append(key)
-                        event(state, "VISITED", f"Marked FVG as traded: {key}")
+                        actual_dist = abs(fill_price - sl)
+                        
+                        # If SL is too tight (< 0.3%/0.5%), we shift it slightly to survive noise
+                        # OR we can discard the trade if preferred. Here we shift it.
+                        if actual_dist < min_dist_price:
+                            if dire == "LONG":
+                                sl = fill_price - min_dist_price
+                            else:
+                                sl = fill_price + min_dist_price
+                            actual_dist = min_dist_price
+                        
+                        pt["entry_price"] = round(fill_price, 8)
+                        pt["sl_price"] = round(sl, 8)
+                        
+                        # Recalculate TP based on the NEW entry and 2R risk
+                        if dire == "LONG":
+                            pt["tp_price"] = round(fill_price + (actual_dist * RISK_REWARD), 8)
+                        else:
+                            pt["tp_price"] = round(fill_price - (actual_dist * RISK_REWARD), 8)
+                        
+                    res_trade = open_trade(state, pt)
+                    if res_trade is not None:
+                        key = pt.get("signal_key")
+                        if key and key not in state.get("visited_signals", []):
+                            state.setdefault("visited_signals", []).append(key)
+                            event(state, "VISITED", f"Marked FVG as traded: {key}")
                 else:
                     still_pending.append(pt)
             else:
@@ -1594,96 +1735,146 @@ def run_scan(state: Dict, chains_to_scan: List[str]):
         )
         return
 
-    # 4. Scan all coins across all chains for fresh signals
+    # 4. Scan all coins for fresh signals
     signals_found = []
-    for chain_name in chains_to_scan:
+    if CURRENT_MODEL == "liquidity_transfer":
         for sym_raw in LIVE_WATCHLIST:
             if ":" in sym_raw:
                 sym, ex_id = sym_raw.split(":")
             else:
                 sym, ex_id = sym_raw, "binance"
 
-            if already_trading(state, sym, chain_name):
+            if already_trading(state, sym, "liquidity_transfer"):
                 continue
 
-            print(f"    Scanning {sym} [{chain_name.upper()}]...", end=" ", flush=True)
+            print(f"    Scanning {sym} [4H->15M LT]...", end=" ", flush=True)
             try:
-                sig = scan_for_signal(sym, chain_name, ex_id)
-                if sig:
-                    # ── QUALITY GATE 1: Minimum Setup Tier ──
-                    tier_rank = {"S": -1, "A++": 0, "A": 1, "B": 2}
-                    min_rank  = {"S": -1, "A++": 0, "A": 1, "B": 2}.get(MIN_SETUP_TIER, 1)
-                    sig_rank  = tier_rank.get(sig.get("setup_tier", "B"), 2)
-                    if sig_rank > min_rank:
-                        print(f"SKIP (tier {sig['setup_tier']} below minimum {MIN_SETUP_TIER})")
-                        continue
-
-                    # ── QUALITY GATE 2: Displacement Strength ──
-                    disp = sig.get("metadata", {}).get("displacement_strength", 0)
-                    if disp < MIN_DISPLACEMENT_STRENGTH:
-                        print(f"SKIP (displacement {disp:.2f}x below {MIN_DISPLACEMENT_STRENGTH}x)")
-                        continue
-
-                    # Skip this FVG if we already traded it this session
-                    if sig["signal_key"] in state.get("visited_signals", []):
-                        print(f"SKIP (already traded this FVG zone)")
+                active_sig, pending_sig, status_msg = scan_for_liquidity_transfer_signal(sym, ex_id)
+                if active_sig:
+                    if active_sig["signal_key"] in state.get("visited_signals", []):
+                        print(f"SKIP (already traded this zone)")
                     else:
-                        cur  = sig["current_price"]
-                        ent  = sig["entry_price"]
-                        dire = sig["direction"]
-                        sl   = sig["sl_price"]
-                        
-                        sig["expires_at"] = (datetime.now() + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
-
-                        is_active = False
-                        if dire == "SHORT":
-                            if cur >= ent and cur < sl:
-                                is_active = True
-                            elif cur >= sl:
-                                print(f"SKIP (price {cur:.4f} at/above SHORT SL {sl:.4f})")
-                                continue
-                        else:  # LONG
-                            if cur <= ent and cur > sl:
-                                is_active = True
-                            elif cur <= sl:
-                                print(f"SKIP (price {cur:.4f} at/below LONG SL {sl:.4f})")
-                                continue
-                                
-                        if is_active:
-                            sig["entry_price"] = cur
-                            if dire == "LONG":
-                                actual_risk = cur - sl
-                                sig["tp_price"] = round(cur + actual_risk * 2.0, 8)
-                            else:
-                                actual_risk = sl - cur
-                                sig["tp_price"] = round(cur - actual_risk * 2.0, 8)
-                                
-                            signals_found.append(sig)
-                            print(f"SIGNAL ACTIVE! {dire} @ {cur:.4f} Tier:{sig['setup_tier']}")
+                        signals_found.append(active_sig)
+                        print(f"SIGNAL ACTIVE! {active_sig['direction']} @ {active_sig['entry_price']:.4f}")
+                elif pending_sig:
+                    if pending_sig["signal_key"] in state.get("visited_signals", []):
+                        print(f"SKIP (already traded this zone)")
+                    else:
+                        already_pending = any(
+                            pt.get("signal_key") == pending_sig["signal_key"] or pt.get("symbol") == sym
+                            for pt in state.get("pending_trades", [])
+                        )
+                        if not already_pending:
+                            sig_store = {k: v for k, v in pending_sig.items() if k not in ("df_htf", "df_mtf", "df_ltf")}
+                            state.setdefault("pending_trades", []).append(sig_store)
+                            print(f"QUEUED PENDING {pending_sig['direction']} @ {pending_sig['entry_price']:.4f} (Cur: {pending_sig['current_price']:.4f})")
                         else:
-                            already_pending = False
-                            for pt in state.get("pending_trades", []):
-                                if pt.get("signal_key") == sig["signal_key"] or pt.get("symbol") == sig["symbol"]:
-                                    already_pending = True
-                                    break
-                            if not already_pending:
-                                sig_store = {k: v for k, v in sig.items() if k != "df_ltf"}
-                                state.setdefault("pending_trades", []).append(sig_store)
-                                print(f"QUEUED PENDING {dire} @ {ent:.4f} (Cur: {cur:.4f})")
-                            else:
-                                print(f"SKIP (already pending on symbol/zone)")
+                            print(f"SKIP (already pending on symbol)")
                 else:
-                    print("no setup")
+                    print(status_msg)
             except Exception as e:
                 print(f"ERROR: {e}")
+    else:
+        for chain_name in chains_to_scan:
+            for sym_raw in LIVE_WATCHLIST:
+                if ":" in sym_raw:
+                    sym, ex_id = sym_raw.split(":")
+                else:
+                    sym, ex_id = sym_raw, "binance"
+
+                if already_trading(state, sym, chain_name):
+                    continue
+
+                print(f"    Scanning {sym} [{chain_name.upper()}]...", end=" ", flush=True)
+                try:
+                    sig = scan_for_signal(sym, chain_name, ex_id)
+                    if sig:
+                        # ── QUALITY GATE 1: Minimum Setup Tier ──
+                        tier_rank = {"S": -1, "A++": 0, "A": 1, "B": 2}
+                        min_rank  = {"S": -1, "A++": 0, "A": 1, "B": 2}.get(MIN_SETUP_TIER, 1)
+                        sig_rank  = tier_rank.get(sig.get("setup_tier", "B"), 2)
+                        if sig_rank > min_rank:
+                            print(f"SKIP (tier {sig['setup_tier']} below minimum {MIN_SETUP_TIER})")
+                            continue
+
+                        # ── QUALITY GATE 2: Displacement Strength ──
+                        disp = sig.get("metadata", {}).get("displacement_strength", 0)
+                        if disp < MIN_DISPLACEMENT_STRENGTH:
+                            print(f"SKIP (displacement {disp:.2f}x below {MIN_DISPLACEMENT_STRENGTH}x)")
+                            continue
+
+                        # ── QUALITY GATE 3: Session Filter (Task 3) ──
+                        allowed_session, session_name = check_session_allows_trade(sig.get("setup_tier", "B"))
+                        if not allowed_session:
+                            print(f"SKIP (tier {sig['setup_tier']} not allowed in {session_name} session)")
+                            continue
+
+                        # ── QUALITY GATE 4: Correlation Exposure (Task 5) ──
+                        if is_correlated_trade_open(state, sym, sig["direction"]):
+                            print(f"SKIP (correlated position already open in same direction)")
+                            continue
+
+                        # Skip this FVG if we already traded it this session
+                        if sig["signal_key"] in state.get("visited_signals", []):
+                            print(f"SKIP (already traded this FVG zone)")
+                        else:
+                            cur  = sig["current_price"]
+                            ent  = sig["entry_price"]
+                            dire = sig["direction"]
+                            sl   = sig["sl_price"]
+                            
+                            sig["expires_at"] = (datetime.now() + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
+
+                            is_active = False
+                            if dire == "SHORT":
+                                if cur >= ent and cur < sl:
+                                    is_active = True
+                                elif cur >= sl:
+                                    print(f"SKIP (price {cur:.4f} at/above SHORT SL {sl:.4f})")
+                                    continue
+                            else:  # LONG
+                                if cur <= ent and cur > sl:
+                                    is_active = True
+                                elif cur <= sl:
+                                    print(f"SKIP (price {cur:.4f} at/below LONG SL {sl:.4f})")
+                                    continue
+                                    
+                            if is_active:
+                                sig["entry_price"] = cur
+                                if dire == "LONG":
+                                    actual_risk = cur - sl
+                                    sig["tp_price"] = round(cur + actual_risk * RISK_REWARD, 8)
+                                else:
+                                    actual_risk = sl - cur
+                                    sig["tp_price"] = round(cur - actual_risk * RISK_REWARD, 8)
+                                    
+                                signals_found.append(sig)
+                                print(f"SIGNAL ACTIVE! {dire} @ {cur:.4f} Tier:{sig['setup_tier']}")
+                            else:
+                                already_pending = False
+                                for pt in state.get("pending_trades", []):
+                                    if pt.get("signal_key") == sig["signal_key"] or pt.get("symbol") == sig["symbol"]:
+                                        already_pending = True
+                                        break
+                                if not already_pending:
+                                    non_serializable = {"df_ltf", "df_htf", "df_mtf", "htf_sfp_detail", "ltf_sfp_detail", "_full_df_len"}
+                                    sig_store = {k: v for k, v in sig.items() if k not in non_serializable}
+                                    state.setdefault("pending_trades", []).append(sig_store)
+                                    print(f"QUEUED PENDING {dire} @ {ent:.4f} (Cur: {cur:.4f})")
+                                else:
+                                    print(f"SKIP (already pending on symbol/zone)")
+                    else:
+                        print("no setup")
+                except Exception as e:
+                    print(f"ERROR: {e}")
 
     if not signals_found:
         event(state, "SCAN", "No active signals this scan.")
         return
 
-    # 5. Rank signals: A++ > A > B, then by chain priority (daily > weekly > intraday)
-    chain_priority = {"daily": 0, "weekly": 1, "intraday": 2}
-    tier_priority = {"A++": 0, "A": 1, "B": 2}
+    # 5. Rank signals: S > A++ > A > B, then by chain priority (swing > intraday > liquidity_transfer)
+    chain_priority = {"swing": 0, "intraday": 1, "liquidity_transfer": 2}
+    tier_priority = {"S": 0, "A++": 1, "A": 2, "B": 3}
     signals_found.sort(
         key=lambda s: (
             tier_priority.get(s["setup_tier"], 9),
@@ -1705,12 +1896,13 @@ def run_scan(state: Dict, chains_to_scan: List[str]):
     )
 
     for sig in signals_found[:slots]:
-        open_trade(state, sig)
-        # Mark this FVG zone as visited so we never re-enter it
-        key = sig.get("signal_key")
-        if key and key not in state.get("visited_signals", []):
-            state.setdefault("visited_signals", []).append(key)
-            event(state, "VISITED", f"Marked FVG as traded: {key}")
+        res_trade = open_trade(state, sig)
+        # Mark this FVG zone as visited only if trade successfully opened
+        if res_trade is not None:
+            key = sig.get("signal_key")
+            if key and key not in state.get("visited_signals", []):
+                state.setdefault("visited_signals", []).append(key)
+                event(state, "VISITED", f"Marked FVG as traded: {key}")
 
     save_state(state)
 
@@ -1780,6 +1972,7 @@ def _print_startup_summary(state: Dict):
     print("\n" + "=" * 62)
     print("  SMC TRADING ENGINE — STARTUP SUMMARY")
     print("=" * 62)
+    print(f"  Model Instance  : {CURRENT_MODEL.upper()}")
     print(f"  Balance         : ${bal:.2f}  (Peak: ${peak:.2f})")
     print(f"  Drawdown        : {dd_pct:.1f}% from peak  (halt at {TRAILING_HALT_PCT*100:.0f}% = ${halt_lvl:.2f})")
     print(f"  Session (UTC)   : {session}")
@@ -1837,6 +2030,8 @@ def main():
     set_model_paths(args.model)
 
     os.makedirs("exports", exist_ok=True)
+
+    chains_to_scan = [c for c in args.chains if c != "liquidity_transfer"]
 
     # ── STARTUP: Health check (validates all config) ──
     is_healthy = run_system_health_check()

@@ -118,7 +118,7 @@ def get_instance_data(model_name: str) -> Dict[str, Any]:
         "losses": state.get("losses", 0),
         "open_trades": state.get("open_trades", []),
         "pending_trades": state.get("pending_trades", []),
-        "closed_trades": trades[-50:],  # last 50 closed trades
+        "closed_trades": trades[-50:] if trades else state.get("closed_trades", [])[-50:],
     }
 
 

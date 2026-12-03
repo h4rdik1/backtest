@@ -36,6 +36,7 @@ CHART_LOOKBACK_BARS       = 120       # Number of candles to plot on the chart
 ALIGNMENTS = {
     "swing":     {"context": "1w",  "bias": "4h",  "entry": "15m"},  # Weekly -> 4H -> 15M (W/m15)
     "intraday":  {"context": "1d",  "bias": "1h",  "entry": "5m"},   # Daily -> 1H -> 5M (D/m5)
+    "liquidity_transfer": {"context": "4h",  "bias": "4h",  "entry": "15m"},  # 4H Structural Anchor -> 15M Execution
 }
 
 # ── RETIRED ALIGNMENTS (for position management of existing trades) ──
@@ -72,6 +73,11 @@ RISK_REWARD               = 2.0       # 2R — at 40% WR this gives PF 1.33
 FIXED_SL_USDT             = 50.0      # Dollar risk per trade (1% of $5000 account)
 ACCOUNT_SIZE              = 5000.0    # Live capital: $5,000
 AUTO_BREAKEVEN_R          = 1.8       # Move SL to entry at 1.8R (legacy, see BE_TRIGGER_R)
+
+# ── TRADING COSTS (backtest) ───────────────────────
+# Check your own exchange fee tier before relying on these.
+FEE_RATE                  = 0.001     # 0.1% of traded value, charged on every fill
+SLIPPAGE_RATE             = 0.0003    # 0.03% extra on market fills (entry, stop, time exit)
 
 # ── FVG ENGINE (LuxAlgo exact values) ──────────────
 FVG_WICK_RATIO            = 0.36      # CHANGED from 0.5 to match user spec
@@ -111,6 +117,11 @@ OB_SWING_LOOKBACK         = 5         # Bars to look for swing point
 PROTECTED_SWING_LOOKBACK  = 20        # bars to look back for swing high/low
 PROTECTED_SWING_BUFFER    = 0.001     # 0.1% clearance beyond the swing point
 PREFER_HTF_STRUCTURAL_SL  = True      # If True, prioritize HTF SFP stops & use Bias TF for swing SL fallback (avoids LTF shakeouts)
+
+# ── STOP LOSS SOURCE (CISD backtest) ───────────────
+# "4h_sfp" : stop just beyond the wick of the latest closed 4H SFP; no 4H SFP = no trade
+# "legacy" : bias-TF SFP, then entry-TF SFP, protected swing, FVG edge
+SL_MODE                   = "4h_sfp"
 
 # ── CISD ───────────────────────────────────────────
 CISD_BODY_MULT            = 0.3       # 30% of avg range

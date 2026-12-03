@@ -157,9 +157,9 @@ def run_scanner():
                     pass
                     
         # Sort the signals to find the strictly best probability setups
-        # Tier A++ > A > B. For ties, prefer daily over weekly over intraday etc depending on alignment priority.
-        chain_priority = {"daily": 0, "weekly": 1, "intraday": 2}
-        tier_priority = {"A++": 0, "A": 1, "B": 2}
+        # Tier S > A++ > A > B. For ties, prefer swing over intraday over liquidity_transfer.
+        chain_priority = {"swing": 0, "intraday": 1, "liquidity_transfer": 2}
+        tier_priority = {"S": 0, "A++": 1, "A": 2, "B": 3}
         
         signals_found.sort(
             key=lambda s: (

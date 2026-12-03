@@ -173,6 +173,7 @@ def detect_4h_bias_events(df_4h: pd.DataFrame, lookback: int = HTF_LOOKBACK_BARS
 
         cur_low = df_4h["low"].iloc[i]
         cur_high = df_4h["high"].iloc[i]
+        cur_open = df_4h["open"].iloc[i]
         cur_close = df_4h["close"].iloc[i]
 
         eff_lookback = min(lookback, i)
@@ -184,7 +185,7 @@ def detect_4h_bias_events(df_4h: pd.DataFrame, lookback: int = HTF_LOOKBACK_BARS
         event: Optional[BiasEvent] = None
 
         # 1. 4H SFP Check (External Liquidity Raid)
-        # Bullish SFP: low pierces prior 20-bar swing low, but closes back above
+        # Bullish SFP: low pierces prior 20-bar swing low, but candle closes back inside (above rng_lo)
         if cur_low < rng_lo and cur_close > rng_lo:
             event = BiasEvent(
                 close_time=close_time,
@@ -198,7 +199,7 @@ def detect_4h_bias_events(df_4h: pd.DataFrame, lookback: int = HTF_LOOKBACK_BARS
                 htf_target=rng_hi,
                 bar_idx=i
             )
-        # Bearish SFP: high pierces prior 20-bar swing high, but closes back below
+        # Bearish SFP: high pierces prior 20-bar swing high, but candle closes back inside (below rng_hi)
         elif cur_high > rng_hi and cur_close < rng_hi:
             event = BiasEvent(
                 close_time=close_time,
